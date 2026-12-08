@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DC Circuit Simulator</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:#000;color:#e5e5e5}
+header{padding:8px 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;background:#0a0a0a;border-bottom:1px solid #222}
+h1{font-size:16px;margin:0 10px 0 0}
+button,select,input{font:inherit;padding:5px 9px;border:1px solid #333;border-radius:6px;background:#111;color:#e2e8f0;cursor:pointer}
+button.on{background:#0369a1;border-color:#38bdf8}button:hover{background:#1c1c1c}button.run.on{background:#16a34a}
+main{display:flex;flex-wrap:wrap;gap:10px;padding:10px}
+#cv{background:#000;border:1px solid #222;border-radius:8px;max-width:100%;touch-action:none;flex:0 1 960px}
+aside{flex:1 1 280px;min-width:260px}
+#err{background:#7f1d1d;padding:8px;border-radius:6px;margin-bottom:8px}#err:empty{display:none}
+table{border-collapse:collapse;width:100%;margin:6px 0}td,th{border-bottom:1px solid #222;padding:3px 6px;text-align:left;font-size:12px}
+.hint{color:#8a8a8a;font-size:12px;line-height:1.5}
+</style></head><body>
+<header><h1>⚡ DC Circuit Simulator</h1>
+<span id="tools"></span>
+<button id="bUndo">Undo</button><button id="bRot">Rotate (R)</button><button id="bDel">Delete</button>
+<button id="bSave">Save</button><button id="bLoad">Load</button><input type="file" id="file" accept=".json" hidden>
+<button id="bPng">Export PNG</button>
+<select id="lib"><option value="">Course circuits…</option></select>
+<button class="run" id="bRun">▶ Run</button></header>
+<main><canvas id="cv"></canvas>
+<aside><div id="err"></div><div id="props"></div><div id="out"></div>
+<p class="hint">Pick a part, click the grid to place it. <b>Wire</b>: click points (Esc / right-click to stop). <b>Select</b>: click a part, then edit its value; click a switch to flip it (works while running). Keys: R rotate, Del delete, Ctrl+Z undo, Esc select tool. Wires connect at grid points (crossing wires are joined). Values accept k, M, m, u, n (e.g. 4.7k, 10m). Wires are coloured by voltage (red +, blue −, grey 0 V); white dots are conventional current. Hover a point while running to read its node voltage.</p></aside></main>
+<script>
+const G=24,W=40,H=26,D=[[1,0],[0,1],[-1,0],[0,-1]];
+const cv=document.getElementById('cv'),cx=cv.getContext('2d');cv.width=W*G;cv.height=H*G;
+let comps=[],wires=[],sel=null,tool='sel',rot=0,run=false,res=null,err='',undo=[],wstart=null,hov=[0,0];
+const $=id=>document.getElementById(id),key=(x,y)=>x+','+y;
+const NAMES={V:'DC Source',R:'Resistor',S:'Switch',G:'Ground',I:'Current src'};
+const terms=c=>{const d=D[c.r];return c.t=='G'?[[c.x,c.y]]:[[c.x,c.y],[c.x+2*d[0],c.y+2*d[1]]]};
+const snapState=()=>{undo.push(JSON.stringify({comps,wires}));if(undo.length>100)undo.shift()};
+function eng(x,u){if(Math.abs(x)<1e-15)return'0 '+u;for(const[s,f]of[['G',1e9],['M',1e6],['k',1e3],['',1],['m',1e-3],['µ',1e-6],['n',1e-9]])if(Math.abs(x)>=f*0.9995)return+(x/f).toPrecision(4)+' '+s+u;return x.toExponential(2)+' '+u}
+function parseVal(s){const m=/^\s*(-?\d*\.?\d+(?:e-?\d+)?)\s*([GMkKmuµn]?)/.exec(s);if(!m)return null;return parseFloat(m[1])*({G:1e9,M:1e6,k:1e3,K:1e3,m:1e-3,u:1e-6,'µ':1e-6,n:1e-9}[m[2]]||1)}
+
+/* ---------- SOLVER: modified nodal analysis, G·V = I ---------- */
+function solve(){
+  res=null;err='';if(!comps.length)return;
+  const par={},f=k=>{if(par[k]===undefined)par[k]=k;while(par[k]!==k){par[k]=par[par[k]];k=par[k]}return k};
+  const uni=(a,b)=>{par[f(a)]=f(b)};
+  wires.forEach(w=>uni(key(w[0],w[1]),key(w[2],w[3])));
+  const grs=comps.filter(c=>c.t=='G');
+  if(!grs.length){err='Missing ground: place a ground symbol.';return}
+  grs.forEach(c=>uni(key(c.x,c.y),key(grs[0].x,grs[0].y)));
+  const T=comps.map(c=>terms(c).map(p=>f(key(...p)))),g=f(key(grs[0].x,grs[0].y));
+  for(const [i,c] of comps.entries())if(c.t=='V'&&T[i][0]==T[i][1]){err='Shorted source: both terminals of the source are on the same node.';return}
+  // floating-node check: BFS from ground through R, V, closed switch
+  const adj={};comps.forEach((c,i)=>{if(c.t=='R'||c.t=='V'||(c.t=='S'&&c.closed)){(adj[T[i][0]]??=[]).push(T[i][1]);(adj[T[i][1]]??=[]).push(T[i][0])}});
+  const seen=new Set([g]),q=[g];while(q.length){const n=q.pop();(adj[n]||[]).forEach(m=>{if(!seen.has(m)){seen.add(m);q.push(m)}})}
+  if(T.flat().some(r=>!seen.has(r))){err='Floating node: part of the circuit has no path to ground (check wires, open switch, or a current source with no return path).';return}
+  const ids={},nl=[];T.flat().forEach(r=>{if(r!==g&&!(r in ids)){ids[r]=nl.length;nl.push(r)}});
+  const N=nl.length,ex=[];comps.forEach((c,i)=>{if(c.t=='V'||(c.t=='S'&&c.closed))ex.push(i)});
+  const n=N+ex.length,A=Array.from({length:n},()=>Array(n+1).fill(0)),ix=r=>r===g?-1:ids[r];
+  comps.forEach((c,i)=>{if(c.t=='G')return;const a=ix(T[i][0]),b=ix(T[i][1]);
+    if(c.t=='R'){const y=1/Math.max(c.v,1e-9);if(a>=0)A[a][a]+=y;if(b>=0)A[b][b]+=y;if(a>=0&&b>=0){A[a][b]-=y;A[b][a]-=y}}
+    else if(c.t=='I'){if(a>=0)A[a][n]+=c.v;if(b>=0)A[b][n]-=c.v}
+    else if(c.t=='V'||c.closed){const k=N+ex.indexOf(i);if(a>=0){A[a][k]+=1;A[k][a]+=1}if(b>=0){A[b][k]-=1;A[k][b]-=1}A[k][n]=c.t=='V'?c.v:0}});
+  for(let c=0;c<n;c++){let p=c;for(let r=c+1;r<n;r++)if(Math.abs(A[r][c])>Math.abs(A[p][c]))p=r;
+    if(Math.abs(A[p][c])<1e-12){err='Cannot solve: shorted source or conflicting voltage sources (singular matrix).';return}
+    [A[c],A[p]]=[A[p],A[c]];for(let r=0;r<n;r++)if(r!=c){const k=A[r][c]/A[c][c];if(k)for(let j=c;j<=n;j++)A[r][j]-=k*A[c][j]}}
+  const x=A.map((row,i)=>row[n]/row[i]),volt=r=>r===g?0:x[ids[r]];
+  const out=comps.map((c,i)=>{if(c.t=='G')return null;const va=volt(T[i][0]),vb=volt(T[i][1]);
+    const cur=c.t=='R'?(va-vb)/c.v:c.t=='I'?-c.v:ex.includes(i)?x[N+ex.indexOf(i)]:0;
+    const p=c.t=='R'?(va-vb)*cur:-(va-vb)*cur;return{va,vb,i:cur,p}});
+  // wire currents: spread each node's injected current over a spanning tree of its wires
+  const s={};comps.forEach((c,i)=>{if(c.t=='G')return;const[a,b]=terms(c),o=out[i];s[key(...a)]=(s[key(...a)]||0)-o.i;s[key(...b)]=(s[key(...b)]||0)+o.i});
+  const wa={};wires.forEach((w,j)=>{(wa[key(w[0],w[1])]??=[]).push([key(w[2],w[3]),j]);(wa[key(w[2],w[3])]??=[]).push([key(w[0],w[1]),j])});
+  const wf=wires.map(()=>0),vis=new Set();
+  for(const st in wa){if(vis.has(st))continue;vis.add(st);const order=[st],pa={};
+    for(let h=0;h<order.length;h++)for(const[m,j]of wa[order[h]])if(!vis.has(m)){vis.add(m);pa[m]=[order[h],j];order.push(m)}
+    const sub={};order.forEach(k=>sub[k]=s[k]||0);
+    for(let h=order.length-1;h>0;h--){const k=order[h],[p,j]=pa[k];sub[p]+=sub[k];wf[j]=k==key(wires[j][0],wires[j][1])?sub[k]:-sub[k]}}
+  const pv={},ap=k=>{pv[k]=volt(f(k))};wires.forEach(w=>{ap(key(w[0],w[1]));ap(key(w[2],w[3]))});comps.forEach(c=>terms(c).forEach(p=>ap(key(...p))));
+  res={out,nodes:nl.map(r=>volt(r)),wf,pv,vmax:Math.max(1e-9,...Object.values(pv).map(Math.abs))};
+}
+
+/* ---------- EDITING ---------- */
+function addWire(p,q){const pts=[p];if(p[0]!=q[0]&&p[1]!=q[1])pts.push([q[0],p[1]]);pts.push(q);
+  for(let k=0;k<pts.length-1;k++){let[x,y]=pts[k];const[X,Y]=pts[k+1],dx=Math.sign(X-x),dy=Math.sign(Y-y);
+    while(x!=X||y!=Y){const w=[x,y,x+dx,y+dy];x+=dx;y+=dy;if(!wires.some(v=>v[0]==w[0]&&v[1]==w[1]&&v[2]==w[2]&&v[3]==w[3]||v[0]==w[2]&&v[1]==w[3]&&v[2]==w[0]&&v[3]==w[1]))wires.push(w)}}}
+const mk=(t,x,y,r,v)=>comps.push({t,x,y,r,v,closed:true});
+const P=(...p)=>{for(let i=0;i<p.length-1;i++)addWire(p[i],p[i+1])};
+const LIB={
+ 'Series: 12 V, 1k + 1k (6 mA)':()=>{mk('V',4,4,1,12);mk('R',8,4,0,1000);mk('R',16,5,1,1000);P([4,4],[8,4]);P([10,4],[16,4],[16,5]);P([16,7],[16,9],[4,9],[4,6]);mk('G',10,9,0)},
+ 'Parallel: 12 V, 1k | 2k | 3k':()=>{mk('V',4,4,1,12);[1000,2000,3000].forEach((v,i)=>mk('R',8+4*i,4,1,v));P([4,4],[16,4]);P([4,6],[16,6]);mk('G',4,6,0)},
+ 'Mixed + switch: 10 V, 1k + (2k‖2k)':()=>{mk('V',4,4,1,10);mk('S',8,4,0);mk('R',12,4,0,1000);mk('R',18,4,1,2000);mk('R',22,4,1,2000);P([4,4],[8,4]);P([10,4],[12,4]);P([14,4],[22,4]);P([4,6],[22,6]);mk('G',4,6,0)},
+ 'Current source: 10 mA into 1k‖2k':()=>{mk('I',4,4,1,0.01);mk('R',8,4,1,1000);mk('R',12,4,1,2000);P([4,4],[12,4]);P([4,6],[12,6]);mk('G',4,6,0)}};
+for(const k in LIB){const o=document.createElement('option');o.textContent=k;$('lib').appendChild(o)}
+$('lib').onchange=e=>{const k=e.target.value;if(!k)return;snapState();comps=[];wires=[];sel=null;LIB[k]();e.target.value='';refresh()};
+[['sel','Select'],['wire','Wire'],['V','Source'],['R','Resistor'],['S','Switch'],['I','I-source'],['G','Ground']].forEach(([t,l])=>{
+  const b=document.createElement('button');b.textContent=l;b.dataset.t=t;b.onclick=()=>setTool(t);$('tools').appendChild(b)});
+function setTool(t){tool=t;wstart=null;document.querySelectorAll('#tools button').forEach(b=>b.classList.toggle('on',b.dataset.t==t))}
+setTool('sel');
+function refresh(){solve();ui()}
+function delSel(){if(!sel)return;snapState();if(sel.k=='c')comps.splice(sel.i,1);else wires.splice(sel.i,1);sel=null;refresh()}
+function rotSel(){if(sel&&sel.k=='c'){snapState();const c=comps[sel.i];c.r=(c.r+1)%4}else rot=(rot+1)%4;refresh()}
+function doUndo(){if(!undo.length)return;const s=JSON.parse(undo.pop());comps=s.comps;wires=s.wires;sel=null;refresh()}
+$('bUndo').onclick=doUndo;$('bRot').onclick=rotSel;$('bDel').onclick=delSel;
+$('bRun').onclick=()=>{run=!run;$('bRun').classList.toggle('on',run);$('bRun').textContent=run?'■ Stop':'▶ Run';ui()};
+$('bSave').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({comps,wires})]));a.download='circuit.json';a.click()};
+$('bLoad').onclick=()=>$('file').click();
+$('file').onchange=e=>{const r=new FileReader();r.onload=()=>{try{const s=JSON.parse(r.result);snapState();comps=s.comps;wires=s.wires;sel=null;refresh()}catch(x){alert('Invalid file')}};r.readAsText(e.target.files[0]);e.target.value=''};
+$('bPng').onclick=()=>{cv.toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='circuit.png';a.click()})};
+const toGrid=e=>{const r=cv.getBoundingClientRect(),x=(e.clientX-r.left)*cv.width/r.width/G,y=(e.clientY-r.top)*cv.height/r.height/G;return[x,y]};
+const dseg=(px,py,a,b)=>{const dx=b[0]-a[0],dy=b[1]-a[1],l=dx*dx+dy*dy,t=l?Math.max(0,Math.min(1,((px-a[0])*dx+(py-a[1])*dy)/l)):0;return Math.hypot(px-a[0]-t*dx,py-a[1]-t*dy)};
+cv.onmousemove=e=>{const[x,y]=toGrid(e);hov=[Math.round(x),Math.round(y)]};
+cv.oncontextmenu=e=>{e.preventDefault();setTool('sel')};
+cv.onclick=e=>{const[x,y]=toGrid(e),gx=Math.round(x),gy=Math.round(y);
+  if(tool=='sel'){const ci=comps.findIndex(c=>{const t=terms(c);return dseg(x,y,t[0],t[t.length-1])<0.6});
+    if(ci>=0){sel={k:'c',i:ci};if(comps[ci].t=='S'){snapState();comps[ci].closed=!comps[ci].closed;refresh()}else ui()}
+    else{const wi=wires.findIndex(w=>dseg(x,y,[w[0],w[1]],[w[2],w[3]])<0.3);sel=wi>=0?{k:'w',i:wi}:null;ui()}}
+  else if(tool=='wire'){if(!wstart)wstart=[gx,gy];else{snapState();addWire(wstart,[gx,gy]);wstart=[gx,gy];refresh()}}
+  else{snapState();mk(tool,gx,gy,rot,{V:12,R:1000,I:0.01}[tool]||0);sel={k:'c',i:comps.length-1};refresh()}};
+addEventListener('keydown',e=>{if(e.target.tagName=='INPUT')return;
+  if(e.key=='r'||e.key=='R')rotSel();else if(e.key=='Delete'||e.key=='Backspace')delSel();
+  else if(e.key=='Escape')setTool('sel');else if(e.key=='z'&&(e.ctrlKey||e.metaKey))doUndo();
+  else if(e.key==' '&&sel&&sel.k=='c'&&comps[sel.i].t=='S'){e.preventDefault();snapState();comps[sel.i].closed=!comps[sel.i].closed;refresh()}});
+
+/* ---------- PANEL ---------- */
+function ui(){
+  $('err').textContent=err;
+  const c=sel&&sel.k=='c'?comps[sel.i]:null;let h='';
+  if(c){h=`<b>${NAMES[c.t]}</b> `;if(c.t=='V'||c.t=='R'||c.t=='I')h+=`<input id="val" size="9" value="${c.v}"> ${{V:'V',R:'Ω',I:'A'}[c.t]}`;if(c.t=='S')h+=c.closed?'closed':'open'}
+  $('props').innerHTML=h;
+  const iv=$('val');if(iv)iv.onchange=()=>{const v=parseVal(iv.value);if(v!==null&&(c.t!='R'||v>0)){snapState();c.v=v;refresh()}else iv.value=c.v};
+  let o='';
+  if(run&&res){o='<table><tr><th>Node</th><th>Voltage</th></tr><tr><td>GND</td><td>0 V</td></tr>'+res.nodes.map((v,i)=>`<tr><td>N${i+1}</td><td>${eng(v,'V')}</td></tr>`).join('')+'</table>'+
+   '<table><tr><th>Part</th><th>ΔV (a→b)</th><th>Current</th><th>Power</th></tr>'+comps.map((c,i)=>{const r=res.out[i];return r?`<tr><td>${c.t}${i+1}</td><td>${eng(r.va-r.vb,'V')}</td><td>${eng(r.i,'A')}</td><td>${eng(r.p,'W')}${c.t=='V'||c.t=='I'?' (supplied)':''}</td></tr>`:''}).join('')+'</table>'+
+   '<div class="hint">Current is a→b through the part (a = first terminal; the source’s + terminal). A negative source current means it is delivering power.</div>'}
+  else if(!run)o='<div class="hint">Press ▶ Run to solve and animate.</div>';
+  $('out').innerHTML=o}
+
+/* ---------- DRAWING ---------- */
+function drawC(c,i){const L=2*G,on=sel&&sel.k=='c'&&sel.i==i;cx.save();cx.translate(c.x*G,c.y*G);cx.rotate(c.r*Math.PI/2);
+  cx.strokeStyle=on?'#38bdf8':'#f5f5f5';cx.fillStyle=cx.strokeStyle;cx.lineWidth=2;cx.beginPath();
+  if(c.t=='G'){cx.rotate(Math.PI/2-0);cx.moveTo(0,0);cx.lineTo(10,0);for(const[d,h]of[[10,12],[15,8],[20,4]]){cx.moveTo(d,-h);cx.lineTo(d,h)}}
+  else if(c.t=='R'){cx.moveTo(0,0);cx.lineTo(10,0);for(let k=0;k<6;k++)cx.lineTo(10+(k+.5)*28/6,k%2?7:-7);cx.lineTo(38,0);cx.lineTo(L,0)}
+  else{cx.moveTo(0,0);cx.lineTo(10,0);cx.moveTo(38,0);cx.lineTo(L,0);
+    if(c.t=='S'){if(c.closed)cx.lineTo(10,0);else{cx.moveTo(10,0);cx.lineTo(36,-12)}if(c.closed){cx.moveTo(10,0);cx.lineTo(38,0)}}
+    else{cx.moveTo(38,0);cx.arc(24,0,14,0,7);if(c.t=='I'){cx.moveTo(34,0);cx.lineTo(14,0);cx.moveTo(19,-4);cx.lineTo(14,0);cx.lineTo(19,4)}}}
+  cx.stroke();cx.restore();
+  terms(c).forEach(p=>{cx.fillStyle='#f59e0b';cx.beginPath();cx.arc(p[0]*G,p[1]*G,3,0,7);cx.fill()});
+  if(c.t=='G')return;const t=terms(c),mx=(t[0][0]+t[1][0])/2*G,my=(t[0][1]+t[1][1])/2*G,hz=c.r%2==0;
+  if(c.t=='V'){cx.fillStyle='#e2e8f0';cx.font='bold 13px sans-serif';cx.textAlign='center';cx.textBaseline='middle';
+    const d=D[c.r];cx.fillText('+',t[0][0]*G+d[0]*17,t[0][1]*G+d[1]*17);cx.fillText('−',t[1][0]*G-d[0]*17,t[1][1]*G-d[1]*17)}
+  const val=c.t=='S'?(c.closed?'closed':'open'):eng(c.v,{V:'V',R:'Ω',I:'A'}[c.t]);
+  let l1=val,l2='';if(run&&res){const r=res.out[i];l2=c.t=='R'?eng(r.va-r.vb,'V')+' · '+eng(r.i,'A'):c.t=='S'?eng(r.i,'A'):c.t=='V'?eng(-r.i,'A')+' out':eng(r.va-r.vb,'V')}
+  cx.font='12px sans-serif';cx.fillStyle='#7dd3fc';cx.textAlign=hz?'center':'left';
+  const tx=hz?mx:mx+14,ty=hz?my-22:my-6;cx.fillText(l1,tx,ty);cx.fillStyle='#fde68a';cx.fillText(l2,tx,ty+14)}
+function dots(x1,y1,x2,y2,i,ph){const a=Math.abs(i);if(a<1e-9)return;const sp=14,v=15+28*Math.log10(1+a*1000),len=Math.hypot(x2-x1,y2-y1),ux=(x2-x1)/len,uy=(y2-y1)/len,off=((ph*v*Math.sign(i))%sp+sp)%sp;
+  cx.fillStyle='#fff';for(let s=off;s<len;s+=sp){cx.beginPath();cx.arc(x1+ux*s,y1+uy*s,2.6,0,7);cx.fill()}}
+function vcol(v){if(!(run&&res))return'#9ca3af';const k=Math.min(1,Math.abs(v)/res.vmax);if(k<1e-6)return'#9ca3af';return v>0?`hsl(${10+20*(1-k)},90%,${45+15*k}%)`:`hsl(215,90%,${45+15*k}%)`}
+const wcol=w=>{cx.strokeStyle=sel&&sel.k=='w'&&sel.i==wires.indexOf(w)?'#38bdf8':vcol(run&&res?res.pv[key(w[0],w[1])]:0)};
+function draw(t){cx.clearRect(0,0,cv.width,cv.height);cx.fillStyle='#262626';
+  for(let x=0;x<=W;x++)for(let y=0;y<=H;y++)cx.fillRect(x*G-1,y*G-1,2,2);
+  wires.forEach((w,j)=>{cx.strokeStyle=sel&&sel.k=='w'&&sel.i==j?'#38bdf8':wcol(w);cx.lineWidth=2.5;cx.beginPath();cx.moveTo(w[0]*G,w[1]*G);cx.lineTo(w[2]*G,w[3]*G);cx.stroke()});
+  comps.forEach(drawC);
+  if(run&&res){const ph=t/1000;wires.forEach((w,j)=>dots(w[0]*G,w[1]*G,w[2]*G,w[3]*G,res.wf[j],ph));
+    comps.forEach((c,i)=>{if(c.t=='G'||(c.t=='S'&&!c.closed))return;const[a,b]=terms(c);dots(a[0]*G+0,a[1]*G,b[0]*G,b[1]*G,res.out[i].i,ph)})}
+  if(tool=='wire'&&wstart){cx.strokeStyle='#38bdf877';cx.lineWidth=2;cx.beginPath();cx.moveTo(wstart[0]*G,wstart[1]*G);cx.lineTo(hov[0]*G,wstart[1]*G);cx.lineTo(hov[0]*G,hov[1]*G);cx.stroke()}
+  if(run&&res&&res.pv[key(...hov)]!==undefined){cx.fillStyle='#fff';cx.font='bold 12px sans-serif';cx.textAlign='left';cx.fillText('Node: '+eng(res.pv[key(...hov)],'V'),hov[0]*G+10,hov[1]*G-10)}
+  cx.strokeStyle='#38bdf8';cx.lineWidth=1;cx.beginPath();cx.arc(hov[0]*G,hov[1]*G,5,0,7);cx.stroke();
+  requestAnimationFrame(draw)}
+LIB['Series: 12 V, 1k + 1k (6 mA)']();refresh();requestAnimationFrame(draw);
+</script></body></html>
